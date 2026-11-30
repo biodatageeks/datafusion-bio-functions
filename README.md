@@ -53,7 +53,8 @@ Scalar functions modelled on [seqkit](https://github.com/shenwei356/seqkit) and 
 | `seq_revcomp(seq)` / `seq_complement(seq)` | `alphabet = 'dna'` (or `'rna'`), `strict = false` | seqkit `seq -r -p`, seqfu `rc`, seqtk `seq -r`, Biopython |
 | `seq_reverse(seq)` | — | reverses any string by code point, ignoring the IUPAC alphabet; e.g. a FASTQ quality alongside `seq_revcomp` |
 | `seq_gc_content(seq)` | `denominator = 'length'` (or `'acgt'`) | seqkit `fx2tab -B GC` (`'acgt'`: `fx2tab -g`) |
-| `seq_translate(seq)` | `frame = 1` (±1..3), `table = 1` (NCBI id), `to_stop = false` | Biopython `Seq.translate`, seqkit `translate` |
+| `seq_translate(seq)` | `frame = 1` (±1..3), `table = 1` (NCBI id), `to_stop = false`, `stop_symbol = '*'`, `cds = false`, `ambiguous = 'x'` | Biopython `Seq.translate`, seqkit `translate` |
+| `seq_hash(seq)` | `canonical = false` | Case-sensitive XXH3-64. Canonical mode treats U/u as T/t and returns the smaller hash of the two DNA strands. Soft-masked and uppercase reads can hash differently. |
 | `seq_mean_quality(qual)` | `offset = 33`, `method = 'error_prob'` (or `'arithmetic'`) | seqkit `fx2tab -q` |
 
 ```sql
@@ -61,6 +62,8 @@ SELECT name, seq_revcomp(sequence) AS rc, seq_gc_content(sequence) AS gc FROM re
 ```
 
 The byte-level kernels live in `datafusion_bio_function_seq::kernels` with no Arrow types, so non-DataFusion engines (polars-bio's Polars expression plugin) share the same code. Register the functions with `datafusion_bio_function_seq::register_seq_functions(&ctx)`.
+
+**Rust API migration.** `Translator::translate_into` now returns `Result<(), KernelError>` so it can report invalid coding sequences when CDS validation is enabled. Callers can propagate the result with `translator.translate_into(seq, &mut out)?;`.
 
 ### VEP Annotation
 
