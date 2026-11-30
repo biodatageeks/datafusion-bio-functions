@@ -406,6 +406,11 @@ async fn orfs() {
     assert!(e.contains("unknown NCBI translation table 7"), "{e}");
     let e = error("SELECT seq_orfs('ATG', 1, 1, 'plus')").await;
     assert!(e.contains("invalid strands 'plus'"), "{e}");
+    let e = error("SELECT seq_orfs('ATG', 1, 1, 'both', 'table', false, 1 = 1)").await;
+    assert!(
+        e.contains("include_protein must be a literal true or false"),
+        "{e}"
+    );
 
     let fields = |t: DataType| match t {
         DataType::List(item) => match item.data_type() {
@@ -523,6 +528,7 @@ async fn molecular_weight() {
     };
     // Bio.SeqUtils.molecular_weight, Biopython 1.88.
     assert_close(mw("'ACGT'").await, 1253.8027);
+    assert_close(mw("'AC\u{00a0}GT'").await, 1253.8027);
     assert_close(mw("'ACGT', 'DNA', true").await, 2507.6054);
     assert_close(mw("'ACGT', 'DNA', false, true").await, 1235.7874);
     assert_close(mw("'ACGT', 'DNA', false, false, true").await, 1253.213097);
@@ -552,6 +558,10 @@ async fn hash() {
         "2721565146873327973"
     );
     assert_eq!(one_display("SELECT seq_hash(NULL)").await, None);
+    assert_eq!(
+        one_display("SELECT seq_hash('AUG', true)").await.unwrap(),
+        "9694178188200151311"
+    );
     assert_eq!(one_type("SELECT seq_hash('A')").await, DataType::UInt64);
 }
 

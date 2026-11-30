@@ -33,8 +33,11 @@
 //! `seq_orfs` and `seq_find_motif` report 1-based closed coordinates unless
 //! `zero_based` is true, which gives 0-based half-open ones. `seq_orfs`
 //! returns a list of `{start, end, strand, frame, aa_len, has_start,
-//! has_stop}` structs, with a `protein` field when `include_protein` is the
-//! literal `true`.
+//! has_stop}` structs. When supplied, `include_protein` must be a boolean
+//! literal because `true` adds a `protein` field to the result schema.
+//!
+//! `seq_hash` is case-sensitive, including in canonical mode. Canonical
+//! hashing treats U/u as T/t and returns the smaller hash of the two DNA strands.
 //!
 //! Lengths count bytes, so the `length` denominator of `seq_gc_content`
 //! counts a non-ASCII character as several bytes. Sequence data is ASCII in
@@ -386,11 +389,17 @@ impl ScalarUDFImpl for SeqUdf {
             .iter()
             .map(|field| field.data_type().clone())
             .collect();
-        let include_protein = self.kind == Kind::Orfs
-            && matches!(
-                args.scalar_arguments.get(1 + ORFS_INCLUDE_PROTEIN),
-                Some(Some(ScalarValue::Boolean(Some(true))))
-            );
+        let include_protein = if self.kind == Kind::Orfs {
+            match args.scalar_arguments.get(1 + ORFS_INCLUDE_PROTEIN) {
+                None => false,
+                Some(Some(ScalarValue::Boolean(Some(value)))) => *value,
+                Some(_) => {
+                    return plan_err!("seq_orfs: include_protein must be a literal true or false");
+                }
+            }
+        } else {
+            false
+        };
         Ok(Arc::new(Field::new(
             self.kind.name(),
             self.output_type(&types, include_protein),

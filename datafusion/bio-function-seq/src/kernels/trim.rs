@@ -233,6 +233,19 @@ mod tests {
     }
 
     #[test]
+    fn sliding_window_keeps_one_base_after_a_rounded_window_sum() {
+        // Trimmomatic 0.39: SLIDINGWINDOW:409203:41.000004 keeps one A/J.
+        // At this length the Q41 sum rounds up to the required f32 total,
+        // although every individual quality is below the trimming threshold.
+        let len = 409_203;
+        let trimmer = QualityTrimmer::new(None, None, Some((len as i64, 41.000004)), 33).unwrap();
+        assert_eq!(
+            trimmer.span(&vec![b'A'; len], &vec![b'J'; len]).unwrap(),
+            (0, 1)
+        );
+    }
+
+    #[test]
     fn steps_run_in_order() {
         // LEADING:10 TRAILING:10 SLIDINGWINDOW:4:15
         let mut expected = [None; 11];

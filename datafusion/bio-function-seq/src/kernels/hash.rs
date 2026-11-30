@@ -3,19 +3,25 @@
 use twox_hash::XxHash3_64;
 
 use super::complement::{Alphabet, revcomp_into};
+use super::transcribe::back_transcribe_into;
 
 /// The XXH3 64-bit hash (seed 0) of the sequence bytes.
 ///
-/// With `canonical`, the smaller of the hash of `seq` and the hash of its
-/// DNA reverse complement, so a sequence and its reverse complement hash
-/// equally. `scratch` holds the reverse complement between calls.
+/// With `canonical`, U/u is treated as T/t and the smaller hash of the two
+/// DNA strands is returned. `scratch` holds the reverse complement between calls.
 ///
 /// Case is not folded. The values are stable across releases and platforms.
 pub fn seq_hash(seq: &[u8], canonical: bool, scratch: &mut Vec<u8>) -> u64 {
-    let forward = XxHash3_64::oneshot(seq);
     if !canonical {
-        return forward;
+        return XxHash3_64::oneshot(seq);
     }
+    let forward = if seq.iter().any(|b| b.eq_ignore_ascii_case(&b'U')) {
+        scratch.clear();
+        back_transcribe_into(seq, scratch);
+        XxHash3_64::oneshot(scratch)
+    } else {
+        XxHash3_64::oneshot(seq)
+    };
     scratch.clear();
     // Non-strict reverse complement cannot fail.
     let _ = revcomp_into(seq, Alphabet::Dna, false, scratch);
@@ -74,12 +80,13 @@ mod tests {
 
         proptest! {
             #[test]
-            fn canonical_ignores_strand(seq in "[ACGTNacgt]{0,80}") {
+            fn canonical_ignores_strand(seq in "[ACGTUNacgtun]{0,80}") {
                 let mut rc = Vec::new();
                 revcomp_into(seq.as_bytes(), Alphabet::Dna, false, &mut rc).unwrap();
                 let rc = String::from_utf8(rc).unwrap();
                 prop_assert_eq!(hash(&seq, true), hash(&rc, true));
-                prop_assert_eq!(hash(&seq, true), hash(&seq, false).min(hash(&rc, false)));
+                let dna = seq.replace('U', "T").replace('u', "t");
+                prop_assert_eq!(hash(&seq, true), hash(&dna, false).min(hash(&rc, false)));
             }
         }
     }

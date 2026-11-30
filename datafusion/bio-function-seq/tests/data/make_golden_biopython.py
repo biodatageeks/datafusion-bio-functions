@@ -1,13 +1,18 @@
+# /// script
+# requires-python = "==3.12.*"
+# dependencies = ["biopython==1.88"]
+# ///
 """Regenerate the Biopython and Trimmomatic golden files for tests/golden_biopython.rs.
 
-Needs Biopython; the checked-in files were made with Biopython 1.88:
+Use CPython 3.12 for its compensated float summation in molecular_weight.
+Run from this directory with the pinned interpreter and Biopython version:
 
-    uv run --no-project --with biopython==1.88 python make_golden_biopython.py
+    uv run --python cpython@3.12 make_golden_biopython.py
 
 The Trimmomatic file needs Java and the Trimmomatic jar (made with 0.39):
 
     TRIMMOMATIC_JAR=/path/to/trimmomatic-0.39.jar \
-        uv run --no-project --with biopython==1.88 python make_golden_biopython.py
+        uv run --python cpython@3.12 make_golden_biopython.py
 
 Without TRIMMOMATIC_JAR the existing trimmomatic.tsv is left untouched.
 
@@ -69,7 +74,8 @@ def write(name, header, rows):
     with open(HERE / name, "w") as fh:
         fh.write("\t".join(header) + "\n")
         for row in rows:
-            fh.write("\t".join(str(v) for v in row) + "\n")
+            # Match the checked-in TSVs, which omit trailing empty fields.
+            fh.write("\t".join(str(v) for v in row).rstrip("\t") + "\n")
     print(f"{name}: {len(rows)} rows", file=sys.stderr)
 
 

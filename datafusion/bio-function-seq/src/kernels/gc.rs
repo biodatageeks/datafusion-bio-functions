@@ -76,7 +76,10 @@ pub fn gc_counts(seq: &[u8]) -> GcCounts {
 
 /// GC fraction between 0 and 1, or `None` when the denominator is zero.
 pub fn gc_content(seq: &[u8], denominator: GcDenominator) -> Option<f64> {
-    let counts = gc_counts(seq);
+    gc_fraction(gc_counts(seq), denominator)
+}
+
+fn gc_fraction(counts: GcCounts, denominator: GcDenominator) -> Option<f64> {
     let total = match denominator {
         GcDenominator::Length => counts.len,
         GcDenominator::Acgt => counts.acgt,
@@ -121,6 +124,26 @@ impl Windows {
             .step_by(self.step)
             .map(move |start| start..start.saturating_add(self.window).min(len))
     }
+
+    /// For overlapping windows, count only the bases leaving or entering.
+    fn rolling_counts(
+        self,
+        seq: &[u8],
+        count: impl Fn(&[u8]) -> [usize; 2],
+    ) -> impl Iterator<Item = (usize, [usize; 2])> {
+        debug_assert!(self.step < self.window);
+        let mut previous = 0..0;
+        let mut totals = [0; 2];
+        self.ranges(seq.len()).map(move |range| {
+            let leaving = count(&seq[previous.start..range.start]);
+            let entering = count(&seq[previous.end..range.end]);
+            for i in 0..2 {
+                totals[i] = totals[i] - leaving[i] + entering[i];
+            }
+            previous = range;
+            (previous.len(), totals)
+        })
+    }
 }
 
 /// Appends the GC content of every window of `seq`, each computed as
@@ -131,32 +154,51 @@ pub fn gc_content_windows_into(
     denominator: GcDenominator,
     out: &mut Vec<Option<f64>>,
 ) {
-    out.extend(
-        windows
-            .ranges(seq.len())
-            .map(|range| gc_content(&seq[range], denominator)),
-    );
+    if windows.step >= windows.window {
+        out.extend(
+            windows
+                .ranges(seq.len())
+                .map(|r| gc_content(&seq[r], denominator)),
+        );
+    } else {
+        let counts = windows.rolling_counts(seq, |bases| {
+            let counts = gc_counts(bases);
+            [counts.gc, counts.acgt]
+        });
+        out.extend(
+            counts.map(|(len, [gc, acgt])| gc_fraction(GcCounts { len, gc, acgt }, denominator)),
+        );
+    }
 }
 
 /// Appends the GC skew `(G - C) / (G + C)` of every window of `seq`,
 /// ignoring case. A window with no G or C gives 0, as in Biopython's
 /// `GC_skew`.
 pub fn gc_skew_into(seq: &[u8], windows: Windows, out: &mut Vec<f64>) {
-    out.extend(windows.ranges(seq.len()).map(|range| {
-        let (mut g, mut c) = (0i64, 0i64);
-        for &b in &seq[range] {
-            match b {
-                b'G' | b'g' => g += 1,
-                b'C' | b'c' => c += 1,
-                _ => {}
-            }
+    let count = |bases: &[u8]| {
+        let (mut g, mut c) = (0, 0);
+        for &b in bases {
+            g += b.eq_ignore_ascii_case(&b'G') as usize;
+            c += b.eq_ignore_ascii_case(&b'C') as usize;
         }
+        [g, c]
+    };
+    let skew = |[g, c]: [usize; 2]| {
         if g + c == 0 {
             0.0
         } else {
-            (g - c) as f64 / (g + c) as f64
+            (g as i64 - c as i64) as f64 / (g + c) as f64
         }
-    }));
+    };
+    if windows.step >= windows.window {
+        out.extend(windows.ranges(seq.len()).map(|r| skew(count(&seq[r]))));
+    } else {
+        out.extend(
+            windows
+                .rolling_counts(seq, count)
+                .map(|(_, counts)| skew(counts)),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -282,6 +324,41 @@ mod window_tests {
                     content(seq, seq.len() as i64, None, d),
                     [gc_content(seq.as_bytes(), d)]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn windows_match_independent_counts() {
+        let seq = b"NgcTS-aCggN";
+        for window in 1..=seq.len() + 2 {
+            for step in 1..=seq.len() + 2 {
+                let windows = Windows::new(window as i64, Some(step as i64)).unwrap();
+                let slices = (0..seq.len())
+                    .step_by(step)
+                    .map(|i| &seq[i..(i + window).min(seq.len())]);
+                let mut skews = vec![2.0];
+                gc_skew_into(seq, windows, &mut skews);
+                let expected = slices.clone().map(|bases| {
+                    let g = bases.iter().filter(|&&b| matches!(b, b'G' | b'g')).count() as f64;
+                    let c = bases.iter().filter(|&&b| matches!(b, b'C' | b'c')).count() as f64;
+                    if g + c == 0.0 { 0.0 } else { (g - c) / (g + c) }
+                });
+                assert!(
+                    skews.into_iter().eq(std::iter::once(2.0).chain(expected)),
+                    "window {window}, step {step}"
+                );
+                for denominator in [GcDenominator::Length, GcDenominator::Acgt] {
+                    let mut fractions = vec![None];
+                    gc_content_windows_into(seq, windows, denominator, &mut fractions);
+                    let expected = slices.clone().map(|bases| gc_content(bases, denominator));
+                    assert!(
+                        fractions
+                            .into_iter()
+                            .eq(std::iter::once(None).chain(expected)),
+                        "window {window}, step {step}"
+                    );
+                }
             }
         }
     }

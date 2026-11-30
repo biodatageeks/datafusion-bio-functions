@@ -95,7 +95,15 @@ impl MolecularWeight {
     /// empty sequence gives the formula's value, one water for a linear
     /// single strand, as Biopython does.
     pub fn weight(&self, seq: &[u8]) -> Option<f64> {
-        let (sum, len) = strand_sum(&self.weights, seq)?;
+        if seq.is_ascii() {
+            return self.weight_of_bytes(seq.iter().copied());
+        }
+        let text = std::str::from_utf8(seq).ok()?;
+        self.weight_of_bytes(text.split_whitespace().flat_map(str::bytes))
+    }
+
+    fn weight_of_bytes(&self, seq: impl Iterator<Item = u8> + Clone) -> Option<f64> {
+        let (sum, len) = strand_sum(&self.weights, seq.clone())?;
         let bonds = (len - 1) as f64;
         let mut weight = sum - bonds * self.water;
         if self.circular {
@@ -115,9 +123,9 @@ impl MolecularWeight {
 /// The summed weight and the number of letters, or `None` for a letter that
 /// has no weight. Uses Neumaier's compensated summation, as Python's `sum`
 /// does for floats (3.12 and later), so results agree with Biopython.
-fn strand_sum(table: &[f64; 256], seq: &[u8]) -> Option<(f64, i64)> {
+fn strand_sum(table: &[f64; 256], seq: impl Iterator<Item = u8>) -> Option<(f64, i64)> {
     let (mut sum, mut compensation, mut len) = (0.0f64, 0.0f64, 0i64);
-    for &b in seq {
+    for b in seq {
         // The ASCII characters Python's str.split() treats as whitespace.
         if matches!(b, b'\t'..=b'\r' | 0x1c..=0x1f | b' ') {
             continue;
@@ -188,6 +196,12 @@ mod tests {
         assert_eq!(mw("MKX", "protein", false, false, false), None);
         assert_eq!(mw("AC-GT", "DNA", false, false, false), None);
         assert_eq!(mw("ACé", "DNA", false, false, false), None);
+        assert_eq!(
+            MolecularWeight::new("DNA", false, false, false)
+                .unwrap()
+                .weight(b"AC\xffGT"),
+            None
+        );
     }
 
     #[test]
@@ -196,6 +210,11 @@ mod tests {
         assert_eq!(
             mw("AC GT\n", "DNA", false, false, false),
             mw("ACGT", "DNA", false, false, false)
+        );
+        let spaced = "\u{2003}AC\u{00a0}\u{1c}G\u{2028}T";
+        assert_eq!(
+            mw(spaced, "DNA", true, true, true),
+            mw("ACGT", "DNA", true, true, true)
         );
     }
 
