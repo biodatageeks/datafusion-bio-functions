@@ -534,6 +534,11 @@ async fn molecular_weight() {
     assert_close(mw("'ACGT', 'DNA', false, false, true").await, 1253.213097);
     assert_close(mw("'ACGU', 'RNA'").await, 1303.7737);
     assert_close(mw("'MKV', 'protein'").await, 376.51460000000003);
+    for args in ["'M\u{fb01}K', 'protein'", "'MFIK', 'protein'"] {
+        assert_close(mw(args).await, 537.715);
+    }
+    // Ł is unknown even though its low byte is ASCII A.
+    assert_eq!(mw("'M\u{0141}K', 'protein'").await, None);
     assert_eq!(mw("'ACGN'").await, None);
     assert_eq!(mw("NULL").await, None);
     let e = error("SELECT seq_molecular_weight('MKV', 'protein', true)").await;

@@ -91,15 +91,22 @@ impl MolecularWeight {
     }
 
     /// The molecular weight of `seq`, or `None` if it has a letter Biopython
-    /// rejects (an ambiguous or unknown one). Whitespace is skipped. An
-    /// empty sequence gives the formula's value, one water for a linear
+    /// rejects (an ambiguous or unknown one). Whitespace is skipped and
+    /// Unicode letters are uppercased before lookup, as in Biopython.
+    /// An empty sequence gives the formula's value, one water for a linear
     /// single strand, as Biopython does.
     pub fn weight(&self, seq: &[u8]) -> Option<f64> {
         if seq.is_ascii() {
             return self.weight_of_bytes(seq.iter().copied());
         }
         let text = std::str::from_utf8(seq).ok()?;
-        self.weight_of_bytes(text.split_whitespace().flat_map(str::bytes))
+        let residues = text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(char::to_uppercase)
+            // Only ASCII residues have weights. '?' goes through the unknown-residue lookup.
+            .map(|c| u8::try_from(c).unwrap_or(b'?'));
+        self.weight_of_bytes(residues)
     }
 
     fn weight_of_bytes(&self, seq: impl Iterator<Item = u8> + Clone) -> Option<f64> {
