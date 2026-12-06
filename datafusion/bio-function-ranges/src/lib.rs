@@ -26,7 +26,9 @@ pub use overlap::{OverlapOutputMode, OverlapProvider};
 pub use physical_planner::BioQueryPlanner;
 pub use physical_planner::IntervalJoinPhysicalOptimizationRule;
 pub use physical_planner::intervals::{ColInterval, ColIntervals, parse as parse_intervals};
-pub use physical_planner::joins::interval_join::IntervalJoinExec;
+pub use physical_planner::joins::interval_join::{
+    IntervalJoinExec, PrebuiltBuildSide, build_prebuilt_build_side,
+};
 pub use session_context::{Algorithm, BioConfig, BioSessionExt, create_bio_session};
 pub use subtract::{SubtractExec, SubtractProvider};
 pub use table_function::register_ranges_functions;
