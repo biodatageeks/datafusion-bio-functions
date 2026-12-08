@@ -4,6 +4,8 @@ use std::sync::OnceLock;
 use ahash::AHashSet;
 use coitrees::{COITree, Interval, IntervalTree};
 
+use crate::index_array::IndexArray;
+
 pub type Position = usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,17 +22,26 @@ struct IntervalMeta {
     position: Position,
 }
 
+/// The parts of a [`NearestIntervalIndex`] ([`NearestIntervalIndex::parts`]): the tree, the
+/// intervals sorted by start, the running maximum of their ends and the intervals sorted by end.
+pub type NearestIndexParts<'a> = (
+    &'a COITree<Position, u32>,
+    &'a [Interval<Position>],
+    &'a [i32],
+    &'a [Interval<Position>],
+);
+
 pub struct NearestIntervalIndex {
     tree: COITree<Position, u32>,
-    by_start: Vec<Interval<Position>>,
+    by_start: IndexArray<Interval<Position>>,
     /// Eagerly allocated because the k=1 include-overlaps hot path probes it on
     /// every query to find the first deterministic overlap in O(log n).
-    prefix_max_end: Vec<i32>,
+    prefix_max_end: IndexArray<i32>,
     /// Lazily initialized: only allocated when a non-overlap search is needed.
     /// For the common k=1 include_overlaps=true hot path where most queries
     /// find overlaps via the COITree, this avoids ~24MB per contig of cache
     /// pressure from a sorted copy that would rarely be accessed.
-    by_end: OnceLock<Vec<Interval<Position>>>,
+    by_end: OnceLock<IndexArray<Interval<Position>>>,
 }
 
 impl std::fmt::Debug for NearestIntervalIndex {
@@ -64,23 +75,65 @@ impl NearestIntervalIndex {
 
         Self {
             tree,
-            by_start,
-            prefix_max_end,
+            by_start: IndexArray::owned(by_start),
+            prefix_max_end: IndexArray::owned(prefix_max_end),
             by_end: OnceLock::new(),
         }
+    }
+
+    /// An index from its parts, as [`NearestIntervalIndex::parts`] gives them: the tree, the
+    /// intervals sorted by start, the running maximum of their ends, and the intervals sorted
+    /// by end (given rather than computed, so an index put back together never builds its own
+    /// copy). The arrays may be shared ([`IndexArray::shared`]), for example by an index
+    /// written to a file once and mapped by many processes. All parts must describe the same
+    /// intervals: an error if their lengths differ.
+    pub fn from_parts(
+        tree: COITree<Position, u32>,
+        by_start: IndexArray<Interval<Position>>,
+        prefix_max_end: IndexArray<i32>,
+        by_end: IndexArray<Interval<Position>>,
+    ) -> datafusion::common::Result<Self> {
+        let n = by_start.len();
+        if prefix_max_end.len() != n || by_end.len() != n || tree.len() != n {
+            return datafusion::common::exec_err!(
+                "NearestIntervalIndex::from_parts: {n} intervals by start, {} by end, {} prefix maxima, {} in the tree",
+                by_end.len(),
+                prefix_max_end.len(),
+                tree.len()
+            );
+        }
+        Ok(Self {
+            tree,
+            by_start,
+            prefix_max_end,
+            by_end: OnceLock::from(by_end),
+        })
+    }
+
+    /// The parts of the index, for example to write it to a file and put it back together
+    /// with [`NearestIntervalIndex::from_parts`]: the tree, the intervals sorted by start, the
+    /// running maximum of their ends and the intervals sorted by end (computed here if no
+    /// query has needed them yet).
+    pub fn parts(&self) -> NearestIndexParts<'_> {
+        (
+            &self.tree,
+            &self.by_start,
+            &self.prefix_max_end,
+            self.by_end(),
+        )
     }
 
     /// Returns the by-end sorted intervals, creating them lazily on first use.
     fn by_end(&self) -> &[Interval<Position>] {
         self.by_end.get_or_init(|| {
-            let mut by_end = self.by_start.clone();
+            let mut by_end = self.by_start.to_vec();
             by_end.sort_by(|a, b| {
                 a.last
                     .cmp(&b.last)
                     .then_with(|| a.first.cmp(&b.first))
                     .then_with(|| a.metadata.cmp(&b.metadata))
             });
-            by_end
+            IndexArray::owned(by_end)
         })
     }
 

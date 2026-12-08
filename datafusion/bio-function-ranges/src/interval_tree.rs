@@ -12,14 +12,16 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 
+use crate::index_array::IndexArray;
+
 use crate::array_utils::get_join_col_arrays;
 use crate::filter_op::FilterOp;
 
 type IntervalHashMap = AHashMap<String, Vec<Interval<()>>>;
 
 pub struct CountOverlapIndex {
-    starts: Vec<i32>,
-    ends: Vec<i32>,
+    starts: IndexArray<i32>,
+    ends: IndexArray<i32>,
 }
 
 impl CountOverlapIndex {
@@ -35,7 +37,30 @@ impl CountOverlapIndex {
         starts.sort_unstable();
         ends.sort_unstable();
 
-        Self { starts, ends }
+        Self {
+            starts: IndexArray::owned(starts),
+            ends: IndexArray::owned(ends),
+        }
+    }
+
+    /// An index from its parts, as [`CountOverlapIndex::parts`] gives them: the interval
+    /// starts and the interval ends, each sorted ascending (one of each per interval). The
+    /// arrays may be shared ([`IndexArray::shared`]); an error if their lengths differ.
+    pub fn from_parts(starts: IndexArray<i32>, ends: IndexArray<i32>) -> Result<Self> {
+        if starts.len() != ends.len() {
+            return datafusion::common::exec_err!(
+                "CountOverlapIndex::from_parts: {} starts but {} ends",
+                starts.len(),
+                ends.len()
+            );
+        }
+        Ok(Self { starts, ends })
+    }
+
+    /// The sorted interval starts and ends, for example to write the index to a file and put
+    /// it back together with [`CountOverlapIndex::from_parts`].
+    pub fn parts(&self) -> (&[i32], &[i32]) {
+        (&self.starts, &self.ends)
     }
 
     /// Count indexed intervals overlapping the query range.
@@ -591,5 +616,62 @@ mod tests {
         assert_eq!(coverage_of(&tree, (10, 20), true), 4);
         // 1-based: [12,14] and [16,18] contribute 3 + 3.
         assert_eq!(coverage_of(&tree, (10, 20), false), 6);
+    }
+}
+
+#[cfg(test)]
+mod index_parts_tests {
+    use std::sync::Arc;
+
+    use coitrees::Interval;
+
+    use super::CountOverlapIndex;
+    use crate::IndexArray;
+
+    fn intervals(n: usize) -> Vec<Interval<()>> {
+        let mut state = 17u64;
+        let mut next = |bound: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % bound
+        };
+        (0..n)
+            .map(|_| {
+                let start = next(50_000) as i32;
+                Interval::new(start, start + 1 + next(400) as i32, ())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn count_index_from_shared_parts_answers_like_built() {
+        let built = CountOverlapIndex::new(intervals(2_000));
+        let (starts, ends) = built.parts();
+        let rebuilt = CountOverlapIndex::from_parts(
+            IndexArray::shared(Arc::new(starts.to_vec())),
+            IndexArray::shared(Arc::new(ends.to_vec())),
+        )
+        .unwrap();
+        for (start, end) in intervals(300).iter().map(|iv| (iv.first - 250, iv.last)) {
+            for half_open in [true, false] {
+                assert_eq!(
+                    built.query_count(start, end, half_open),
+                    rebuilt.query_count(start, end, half_open),
+                    "query_count({start}, {end}, {half_open})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn count_from_parts_rejects_different_lengths() {
+        let built = CountOverlapIndex::new(intervals(10));
+        let (starts, ends) = built.parts();
+        let result = CountOverlapIndex::from_parts(
+            IndexArray::owned(starts.to_vec()),
+            IndexArray::owned(ends[..9].to_vec()),
+        );
+        assert!(result.is_err());
     }
 }
