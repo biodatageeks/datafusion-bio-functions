@@ -85,8 +85,14 @@ impl NearestIntervalIndex {
     /// intervals sorted by start, the running maximum of their ends, and the intervals sorted
     /// by end (given rather than computed, so an index put back together never builds its own
     /// copy). The arrays may be shared ([`IndexArray::shared`]), for example by an index
-    /// written to a file once and mapped by many processes. All parts must describe the same
-    /// intervals: an error if their lengths differ.
+    /// written to a file once and mapped by many processes.
+    ///
+    /// The parts must be those of one index, as `parts` returns them: `by_start` sorted by
+    /// `(first, last, metadata)`; `prefix_max_end[i]` the largest `last` in `by_start[..=i]`;
+    /// `by_end` the same intervals sorted by `(last, first, metadata)`; `tree` built from the
+    /// same intervals, the metadata being the position of the row. Only the lengths are
+    /// checked (an error if they differ): the contents are trusted, and parts that break these
+    /// rules - for example `by_start` and `by_end` swapped - give wrong answers.
     pub fn from_parts(
         tree: COITree<Position, u32>,
         by_start: IndexArray<Interval<Position>>,

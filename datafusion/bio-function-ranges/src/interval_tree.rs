@@ -44,8 +44,10 @@ impl CountOverlapIndex {
     }
 
     /// An index from its parts, as [`CountOverlapIndex::parts`] gives them: the interval
-    /// starts and the interval ends, each sorted ascending (one of each per interval). The
-    /// arrays may be shared ([`IndexArray::shared`]); an error if their lengths differ.
+    /// starts and the interval ends of the same intervals, each sorted ascending (one of each
+    /// per interval). The arrays may be shared ([`IndexArray::shared`]). Only the lengths are
+    /// checked (an error if they differ): the contents are trusted, and arrays that are not
+    /// sorted or not of the same intervals give wrong counts (in debug builds, a panic).
     pub fn from_parts(starts: IndexArray<i32>, ends: IndexArray<i32>) -> Result<Self> {
         if starts.len() != ends.len() {
             return datafusion::common::exec_err!(
@@ -662,6 +664,19 @@ mod index_parts_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn empty_count_index_round_trips() {
+        let built = CountOverlapIndex::new(Vec::new());
+        let (starts, ends) = built.parts();
+        let rebuilt = CountOverlapIndex::from_parts(
+            IndexArray::shared(Arc::new(starts.to_vec())),
+            IndexArray::shared(Arc::new(ends.to_vec())),
+        )
+        .unwrap();
+        assert_eq!(rebuilt.query_count(0, 10, true), 0);
+        assert_eq!(rebuilt.query_count(0, 10, false), 0);
     }
 
     #[test]
