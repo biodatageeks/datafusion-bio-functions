@@ -361,6 +361,14 @@ impl<T: 'static> OnceFut<T> {
         }
     }
 
+    /// A [`OnceFut`] already resolved to `value` - the build side
+    /// of `IntervalJoinExec::try_new_with_build_side`, built before the join is executed.
+    pub(crate) fn ready(value: Arc<T>) -> Self {
+        Self {
+            state: OnceFutState::Ready(Ok(value)),
+        }
+    }
+
     /// Get the result of the computation if it is ready, without consuming it
     #[allow(dead_code)]
     pub(crate) fn get(&mut self, cx: &mut Context<'_>) -> Poll<Result<&T>> {
