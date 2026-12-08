@@ -109,14 +109,18 @@ impl TableProvider for MergeProvider {
     }
 }
 
+/// The physical node of `merge`.
+///
+/// Public, with its fields, so that other crates can name, inspect and rebuild the node -
+/// e.g. the `PhysicalExtensionCodec` of a distributed engine that ships the plan to its workers.
 #[derive(Debug)]
-struct MergeExec {
-    schema: SchemaRef,
-    input: Arc<dyn ExecutionPlan>,
-    columns: Arc<(String, String, String)>,
-    min_dist: i64,
-    strict: bool,
-    cache: Arc<PlanProperties>,
+pub struct MergeExec {
+    pub schema: SchemaRef,
+    pub input: Arc<dyn ExecutionPlan>,
+    pub columns: Arc<(String, String, String)>,
+    pub min_dist: i64,
+    pub strict: bool,
+    pub cache: Arc<PlanProperties>,
 }
 
 impl DisplayAs for MergeExec {
