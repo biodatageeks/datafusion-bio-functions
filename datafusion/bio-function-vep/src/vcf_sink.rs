@@ -1587,6 +1587,11 @@ fn run_assembler_thread_bgzf(
     })
 }
 
+/// The fixed VCF columns, by the reader's column names.
+const CORE_VCF_COLUMNS: [&str; 8] = [
+    "chrom", "start", "end", "id", "ref", "alt", "qual", "filter",
+];
+
 /// Name of the struct column the VCF reader nests a multisample input's FORMAT
 /// data in.
 const GENOTYPES_COLUMN: &str = "genotypes";
@@ -1976,9 +1981,7 @@ pub async fn annotate_to_vcf(
     let vcf_table = "__vep_vcf";
 
     // 2. Classify columns from VCF schema metadata.
-    let core_vcf = [
-        "chrom", "start", "end", "id", "ref", "alt", "qual", "filter",
-    ];
+    let core_vcf = CORE_VCF_COLUMNS;
     let InputVcfColumns {
         mut info_fields,
         format_fields,
@@ -2435,10 +2438,6 @@ mod tests {
 chr1\t100\t.\tA\tG\t50\tPASS\tAF=0.5\tGT:DP\t0|1:10\t1/1:20\n\
 chr1\t200\t.\tC\tT\t60\tPASS\tAF=0.25\tGT:DP\t0/0:5\t0/1:7\n";
 
-    const CORE_VCF: [&str; 8] = [
-        "chrom", "start", "end", "id", "ref", "alt", "qual", "filter",
-    ];
-
     fn format_field(name: &str, format_id: &str) -> datafusion::arrow::datatypes::Field {
         use datafusion::arrow::datatypes::{DataType, Field};
         Field::new(name, DataType::Utf8, true).with_metadata(std::collections::HashMap::from([
@@ -2477,7 +2476,7 @@ chr1\t200\t.\tC\tT\t60\tPASS\tAF=0.25\tGT:DP\t0/0:5\t0/1:7\n";
         .with_metadata(samples_metadata(&["HG002"]));
 
         assert_eq!(
-            classify_input_vcf_columns(&schema, &CORE_VCF),
+            classify_input_vcf_columns(&schema, &CORE_VCF_COLUMNS),
             InputVcfColumns {
                 info_fields: vec!["AF".into()],
                 format_fields: vec!["GT".into(), "fmt_DP".into()],
@@ -2503,7 +2502,7 @@ chr1\t200\t.\tC\tT\t60\tPASS\tAF=0.25\tGT:DP\t0/0:5\t0/1:7\n";
             .with_metadata(samples_metadata(&["S1", "S2"]));
 
         assert_eq!(
-            classify_input_vcf_columns(&schema, &CORE_VCF),
+            classify_input_vcf_columns(&schema, &CORE_VCF_COLUMNS),
             InputVcfColumns {
                 info_fields: vec!["AF".into()],
                 format_fields: vec!["genotypes".into()],
@@ -2519,7 +2518,7 @@ chr1\t200\t.\tC\tT\t60\tPASS\tAF=0.25\tGT:DP\t0/0:5\t0/1:7\n";
         let schema = Schema::new(vec![info_field("genotypes", DataType::Utf8)]);
 
         assert_eq!(
-            classify_input_vcf_columns(&schema, &CORE_VCF),
+            classify_input_vcf_columns(&schema, &CORE_VCF_COLUMNS),
             InputVcfColumns {
                 info_fields: vec!["genotypes".into()],
                 format_fields: vec![],
@@ -2555,7 +2554,7 @@ chr1\t100\t.\tA\tG\t50\tPASS\tDP=30\tGT:DP\t0|1:10\n";
             provider
         };
         let schema = provider.schema();
-        let columns = classify_input_vcf_columns(&schema, &CORE_VCF);
+        let columns = classify_input_vcf_columns(&schema, &CORE_VCF_COLUMNS);
 
         let ctx = SessionContext::new();
         ctx.register_table("v", Arc::new(provider)).unwrap();
