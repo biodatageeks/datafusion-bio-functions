@@ -1587,6 +1587,135 @@ fn run_assembler_thread_bgzf(
     })
 }
 
+/// Name of the struct column the VCF reader nests a multisample input's FORMAT
+/// data in.
+const GENOTYPES_COLUMN: &str = "genotypes";
+
+/// The input VCF's columns the annotated output carries, by role.
+#[derive(Debug, PartialEq)]
+struct InputVcfColumns {
+    /// INFO columns, by column name.
+    info_fields: Vec<String>,
+    /// The FORMAT columns to project: a single-sample input's flat FORMAT
+    /// columns, or a multisample input's one `genotypes` struct.
+    format_fields: Vec<String>,
+    /// The FORMAT keys written to each record, in order.
+    format_tags: Vec<String>,
+    /// The sample columns, in input order.
+    sample_names: Vec<String>,
+}
+
+/// Sorts the input VCF's columns into INFO and FORMAT data, and finds the
+/// FORMAT keys and sample names the output records carry.
+///
+/// A multisample input arrives with its FORMAT data nested in one `genotypes`
+/// struct, whose children are the FORMAT keys; the sample names come from the
+/// schema's `bio.vcf.samples` metadata. A single-sample input has one flat
+/// column per FORMAT key.
+fn classify_input_vcf_columns(
+    vcf_schema: &datafusion::arrow::datatypes::Schema,
+    core_vcf: &[&str],
+) -> InputVcfColumns {
+    use datafusion::arrow::datatypes::DataType;
+
+    let mut info_fields: Vec<String> = Vec::new();
+    let mut format_fields: Vec<String> = Vec::new();
+    // Sample names guessed from flat `{sample}_{key}` FORMAT column names, for
+    // a schema without the reader's sample list.
+    let mut inferred_samples: Vec<String> = Vec::new();
+
+    // The FORMAT keys of a multisample input, which the reader nests in one
+    // `genotypes` struct (one list per key, one item per sample).
+    let mut nested_tags: Option<Vec<String>> = None;
+
+    for field in vcf_schema.fields() {
+        let name = field.name().as_str();
+        if core_vcf.contains(&name) {
+            continue;
+        }
+        // The name alone does not make it that struct: a VCF may declare an
+        // INFO field called `genotypes`, and that one is an ordinary column.
+        if name == GENOTYPES_COLUMN
+            && let DataType::Struct(children) = field.data_type()
+        {
+            nested_tags = Some(children.iter().map(|child| child.name().clone()).collect());
+            format_fields.push(name.to_string());
+            continue;
+        }
+        match field
+            .metadata()
+            .get("bio.vcf.field.field_type")
+            .map(|s| s.as_str())
+        {
+            Some("INFO") => {
+                info_fields.push(name.to_string());
+            }
+            Some("FORMAT") => {
+                if let Some(format_id) = field.metadata().get("bio.vcf.field.format_id") {
+                    if name.len() > format_id.len() + 1 && name.ends_with(format_id.as_str()) {
+                        let sample = name[..name.len() - format_id.len() - 1].to_string();
+                        if !sample.is_empty() && !inferred_samples.contains(&sample) {
+                            inferred_samples.push(sample);
+                        }
+                    }
+                }
+                format_fields.push(name.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    // The reader's own sample list wins: a FORMAT column it renamed to avoid an
+    // INFO id (`fmt_DP`) has the `{sample}_{key}` shape too, and would make
+    // `fmt` a sample.
+    let mut sample_names = vcf_schema
+        .metadata()
+        .get("bio.vcf.samples")
+        .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok())
+        .filter(|names| !names.is_empty())
+        .unwrap_or(inferred_samples);
+    if sample_names.is_empty() && !format_fields.is_empty() {
+        sample_names.push("SAMPLE".to_string());
+    }
+
+    let format_tags: Vec<String> = if let Some(tags) = nested_tags {
+        tags
+    } else if sample_names.len() <= 1 {
+        // The FORMAT id, not the column name: the reader renames a FORMAT
+        // column whose id an INFO field also uses (`fmt_DP`), and the key
+        // written to the record is the id.
+        format_fields
+            .iter()
+            .map(|name| {
+                vcf_schema
+                    .field_with_name(name)
+                    .ok()
+                    .and_then(|field| field.metadata().get("bio.vcf.field.format_id"))
+                    .unwrap_or(name)
+                    .clone()
+            })
+            .collect()
+    } else {
+        let mut tags = Vec::new();
+        for name in &format_fields {
+            if let Some(tag) = name.rsplit('_').next() {
+                let tag_str = tag.to_string();
+                if !tags.contains(&tag_str) {
+                    tags.push(tag_str);
+                }
+            }
+        }
+        tags
+    };
+
+    InputVcfColumns {
+        info_fields,
+        format_fields,
+        format_tags,
+        sample_names,
+    }
+}
+
 /// The columns the annotation output carries, in output order: the core VCF
 /// columns, the input's INFO fields, `CSQ`, the per-sample FORMAT columns, and
 /// — when the record layout is preserved — the carried key-order and raw INFO
@@ -1850,76 +1979,12 @@ pub async fn annotate_to_vcf(
     let core_vcf = [
         "chrom", "start", "end", "id", "ref", "alt", "qual", "filter",
     ];
-    let mut info_fields: Vec<String> = Vec::new();
-    let mut format_fields: Vec<String> = Vec::new();
-    let mut sample_names: Vec<String> = Vec::new();
-
-    for field in vcf_schema.fields() {
-        let name = field.name().as_str();
-        if core_vcf.contains(&name) {
-            continue;
-        }
-        match field
-            .metadata()
-            .get("bio.vcf.field.field_type")
-            .map(|s| s.as_str())
-        {
-            Some("INFO") => {
-                info_fields.push(name.to_string());
-            }
-            Some("FORMAT") => {
-                if let Some(format_id) = field.metadata().get("bio.vcf.field.format_id") {
-                    if name.len() > format_id.len() + 1 && name.ends_with(format_id.as_str()) {
-                        let sample = name[..name.len() - format_id.len() - 1].to_string();
-                        if !sample.is_empty() && !sample_names.contains(&sample) {
-                            sample_names.push(sample);
-                        }
-                    }
-                }
-                format_fields.push(name.to_string());
-            }
-            _ => {}
-        }
-    }
-
-    if sample_names.is_empty() {
-        if let Some(json) = vcf_schema.metadata().get("bio.vcf.samples") {
-            if let Ok(names) = serde_json::from_str::<Vec<String>>(json) {
-                sample_names = names;
-            }
-        }
-    }
-    if sample_names.is_empty() && !format_fields.is_empty() {
-        sample_names.push("SAMPLE".to_string());
-    }
-
-    let unique_format_tags: Vec<String> = if sample_names.len() <= 1 {
-        // The FORMAT id, not the column name: the reader renames a FORMAT
-        // column whose id an INFO field also uses (`fmt_DP`), and the key
-        // written to the record is the id.
-        format_fields
-            .iter()
-            .map(|name| {
-                vcf_schema
-                    .field_with_name(name)
-                    .ok()
-                    .and_then(|field| field.metadata().get("bio.vcf.field.format_id"))
-                    .unwrap_or(name)
-                    .clone()
-            })
-            .collect()
-    } else {
-        let mut tags = Vec::new();
-        for name in &format_fields {
-            if let Some(tag) = name.rsplit('_').next() {
-                let tag_str = tag.to_string();
-                if !tags.contains(&tag_str) {
-                    tags.push(tag_str);
-                }
-            }
-        }
-        tags
-    };
+    let InputVcfColumns {
+        mut info_fields,
+        format_fields,
+        format_tags: unique_format_tags,
+        sample_names,
+    } = classify_input_vcf_columns(&vcf_schema, &core_vcf);
 
     // 3. Count input rows (for progress bar and/or callback total).
     let need_count = config.show_progress || config.on_batch_written.is_some();
@@ -2358,6 +2423,227 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    const TWO_SAMPLE_VCF: &str = "##fileformat=VCFv4.2\n\
+##contig=<ID=chr1,length=1000>\n\
+##INFO=<ID=AF,Number=A,Type=Float,Description=\"Allele frequency\">\n\
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n\
+chr1\t100\t.\tA\tG\t50\tPASS\tAF=0.5\tGT:DP\t0|1:10\t1/1:20\n\
+chr1\t200\t.\tC\tT\t60\tPASS\tAF=0.25\tGT:DP\t0/0:5\t0/1:7\n";
+
+    const CORE_VCF: [&str; 8] = [
+        "chrom", "start", "end", "id", "ref", "alt", "qual", "filter",
+    ];
+
+    fn format_field(name: &str, format_id: &str) -> datafusion::arrow::datatypes::Field {
+        use datafusion::arrow::datatypes::{DataType, Field};
+        Field::new(name, DataType::Utf8, true).with_metadata(std::collections::HashMap::from([
+            ("bio.vcf.field.field_type".to_string(), "FORMAT".to_string()),
+            ("bio.vcf.field.format_id".to_string(), format_id.to_string()),
+        ]))
+    }
+
+    fn info_field(
+        name: &str,
+        data_type: datafusion::arrow::datatypes::DataType,
+    ) -> datafusion::arrow::datatypes::Field {
+        datafusion::arrow::datatypes::Field::new(name, data_type, true).with_metadata(
+            std::collections::HashMap::from([(
+                "bio.vcf.field.field_type".to_string(),
+                "INFO".to_string(),
+            )]),
+        )
+    }
+
+    fn samples_metadata(names: &[&str]) -> std::collections::HashMap<String, String> {
+        std::collections::HashMap::from([(
+            "bio.vcf.samples".to_string(),
+            serde_json::to_string(names).unwrap(),
+        )])
+    }
+
+    #[test]
+    fn single_sample_input_keeps_flat_format_columns() {
+        use datafusion::arrow::datatypes::{DataType, Schema};
+        let schema = Schema::new(vec![
+            info_field("AF", DataType::Float32),
+            format_field("GT", "GT"),
+            format_field("fmt_DP", "DP"),
+        ])
+        .with_metadata(samples_metadata(&["HG002"]));
+
+        assert_eq!(
+            classify_input_vcf_columns(&schema, &CORE_VCF),
+            InputVcfColumns {
+                info_fields: vec!["AF".into()],
+                format_fields: vec!["GT".into(), "fmt_DP".into()],
+                format_tags: vec!["GT".into(), "DP".into()],
+                sample_names: vec!["HG002".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn multisample_input_projects_the_genotypes_struct() {
+        use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
+        let list = |item: DataType| DataType::List(Arc::new(Field::new("item", item, true)));
+        let genotypes = Field::new(
+            "genotypes",
+            DataType::Struct(Fields::from(vec![
+                Field::new("GT", list(DataType::Utf8), true),
+                Field::new("DP", list(DataType::Int32), true),
+            ])),
+            true,
+        );
+        let schema = Schema::new(vec![info_field("AF", DataType::Float32), genotypes])
+            .with_metadata(samples_metadata(&["S1", "S2"]));
+
+        assert_eq!(
+            classify_input_vcf_columns(&schema, &CORE_VCF),
+            InputVcfColumns {
+                info_fields: vec!["AF".into()],
+                format_fields: vec!["genotypes".into()],
+                format_tags: vec!["GT".into(), "DP".into()],
+                sample_names: vec!["S1".into(), "S2".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn an_info_field_called_genotypes_stays_an_info_field() {
+        use datafusion::arrow::datatypes::{DataType, Schema};
+        let schema = Schema::new(vec![info_field("genotypes", DataType::Utf8)]);
+
+        assert_eq!(
+            classify_input_vcf_columns(&schema, &CORE_VCF),
+            InputVcfColumns {
+                info_fields: vec!["genotypes".into()],
+                format_fields: vec![],
+                format_tags: vec![],
+                sample_names: vec![],
+            }
+        );
+    }
+
+    const ONE_SAMPLE_SHARED_DP_VCF: &str = "##fileformat=VCFv4.2\n\
+##contig=<ID=chr1,length=1000>\n\
+##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Total depth\">\n\
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\n\
+chr1\t100\t.\tA\tG\t50\tPASS\tDP=30\tGT:DP\t0|1:10\n";
+
+    /// Reads `vcf_text` with the reader the sink uses, then classifies and
+    /// serializes its records the way the sink does (with a stand-in `CSQ`).
+    async fn serialize_like_the_sink(
+        vcf_text: &str,
+        carry_layout: bool,
+    ) -> (InputVcfColumns, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.vcf");
+        std::fs::write(&path, vcf_text).unwrap();
+        let provider =
+            VcfTableProvider::new(path.to_str().unwrap().to_string(), None, None, None, false)
+                .unwrap();
+        let provider = if carry_layout {
+            provider.with_record_layout().unwrap()
+        } else {
+            provider
+        };
+        let schema = provider.schema();
+        let columns = classify_input_vcf_columns(&schema, &CORE_VCF);
+
+        let ctx = SessionContext::new();
+        ctx.register_table("v", Arc::new(provider)).unwrap();
+        let batches = ctx
+            .sql("SELECT *, 'x' AS \"CSQ\" FROM v")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let zero_based = schema
+            .metadata()
+            .get("bio.coordinate_system_zero_based")
+            .is_some_and(|v| v == "true");
+        let mut info = columns.info_fields.clone();
+        info.push("CSQ".to_string());
+        let lines = batches
+            .iter()
+            .flat_map(|batch| {
+                batch_to_vcf_lines_for_file_format(
+                    batch,
+                    &info,
+                    &columns.format_tags,
+                    &columns.sample_names,
+                    zero_based,
+                    "VCFv4.2",
+                )
+                .unwrap()
+            })
+            .map(|record| record.line)
+            .collect();
+        (columns, lines)
+    }
+
+    /// The FORMAT column and every sample column of each output line, compared
+    /// with the input's.
+    fn assert_sample_columns_kept(vcf_text: &str, lines: &[String], context: &str) {
+        let expected: Vec<&str> = vcf_text
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect();
+        assert_eq!(lines.len(), expected.len(), "{context}");
+        for (line, input) in lines.iter().zip(&expected) {
+            let out: Vec<&str> = line.split('\t').collect();
+            let inp: Vec<&str> = input.split('\t').collect();
+            assert_eq!(out.len(), inp.len(), "{context}: {line}");
+            assert_eq!(out[8..], inp[8..], "{context}: {line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn multisample_records_keep_their_sample_columns() {
+        for carry_layout in [false, true] {
+            let (columns, lines) = serialize_like_the_sink(TWO_SAMPLE_VCF, carry_layout).await;
+            assert_eq!(columns.format_fields, vec!["genotypes".to_string()]);
+            assert_eq!(
+                columns.format_tags,
+                vec!["GT".to_string(), "DP".to_string()]
+            );
+            assert_eq!(
+                columns.sample_names,
+                vec!["S1".to_string(), "S2".to_string()]
+            );
+            assert_sample_columns_kept(
+                TWO_SAMPLE_VCF,
+                &lines,
+                &format!("carry_layout={carry_layout}"),
+            );
+        }
+    }
+
+    /// The reader renames FORMAT `DP` to `fmt_DP` when INFO declares `DP` too;
+    /// that column name must not become the sample's name.
+    #[tokio::test]
+    async fn a_renamed_format_column_does_not_rename_the_sample() {
+        for carry_layout in [false, true] {
+            let (columns, lines) =
+                serialize_like_the_sink(ONE_SAMPLE_SHARED_DP_VCF, carry_layout).await;
+            assert_eq!(columns.sample_names, vec!["HG002".to_string()]);
+            assert_eq!(
+                columns.format_tags,
+                vec!["GT".to_string(), "DP".to_string()]
+            );
+            assert_sample_columns_kept(
+                ONE_SAMPLE_SHARED_DP_VCF,
+                &lines,
+                &format!("carry_layout={carry_layout}"),
+            );
         }
     }
 
