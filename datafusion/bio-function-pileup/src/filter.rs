@@ -1,4 +1,4 @@
-/// Default SAM flag filter: unmapped(4) | secondary(256) | failed_qc(512) | duplicate(1024)
+/// Default SAM flag filter: unmapped(4) | secondary(256) | failed_qc(512) | duplicate(1024).
 pub const DEFAULT_FILTER_FLAG: u32 = 1796;
 
 /// Default minimum mapping quality.
