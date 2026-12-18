@@ -97,12 +97,9 @@ fn write_bam(path: &str) {
         rec.extend_from_slice(name.as_bytes());
         rec.push(0);
         rec.extend_from_slice(&((*n as u32) << 4).to_le_bytes()); // nM, op M = 0
-        for _ in 0..(*n as u32).div_ceil(2) {
-            rec.push(0x11);
-        } // 'A' = 1
-        for _ in 0..*n {
-            rec.push(40);
-        }
+        // 'A' = 1, two bases per byte
+        rec.extend(std::iter::repeat_n(0x11u8, (*n as usize).div_ceil(2)));
+        rec.extend(std::iter::repeat_n(40u8, *n as usize));
         raw.extend_from_slice(&(rec.len() as i32).to_le_bytes());
         raw.extend_from_slice(&rec);
     }
