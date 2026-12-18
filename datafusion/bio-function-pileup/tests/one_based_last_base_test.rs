@@ -57,7 +57,7 @@ fn reg2bin(beg: i32, end: i32) -> u16 {
         return (((1 << 6) - 1) / 7 + (beg >> 23)) as u16;
     }
     if beg >> 26 == end >> 26 {
-        return (((1 << 3) - 1) / 7 + (beg >> 26)) as u16;
+        return (1 + (beg >> 26)) as u16;
     }
     0
 }
