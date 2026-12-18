@@ -165,6 +165,8 @@ async fn one_based_blocks_keep_last_base_of_contig() {
     )
     .await;
     assert_eq!(rows, expected_one_based());
+    // The larger dense array must not add a position past the contig's end.
+    assert_per_base_covers_each_contig_position_once(&ctx, &path).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -206,11 +208,7 @@ async fn one_based_blocks_keep_last_base_with_string_cigar() {
     assert_eq!(rows, expected_one_based());
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn per_base_covers_each_contig_position_once() {
-    let path = temp_bam("per_base");
-    let ctx = SessionContext::new();
-    register_pileup_functions(&ctx);
+async fn assert_per_base_covers_each_contig_position_once(ctx: &SessionContext, path: &str) {
     for (zero_based, first) in [(false, 1), (true, 0)] {
         let sql = format!(
             "SELECT contig, COUNT(*), MIN(pos), MAX(pos), SUM(coverage) FROM depth('{path}', {zero_based}, true) GROUP BY contig ORDER BY contig"
