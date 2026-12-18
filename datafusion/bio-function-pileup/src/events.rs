@@ -181,7 +181,9 @@ pub struct DenseContigDepth {
 impl DenseContigDepth {
     pub fn new(length: usize) -> Self {
         Self {
-            depth: vec![0i32; length + 1], // +1 for end sentinel
+            // +2: 1-based positions run to `length`, and the closing delta of a
+            // read that ends on the last base goes one past that.
+            depth: vec![0i32; length + 2],
             min_touched: None,
             max_touched: None,
         }
