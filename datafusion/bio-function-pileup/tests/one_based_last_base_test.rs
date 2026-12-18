@@ -96,8 +96,8 @@ fn write_bam(path: &str) {
         rec.extend_from_slice(&0i32.to_le_bytes());
         rec.extend_from_slice(name.as_bytes());
         rec.push(0);
-        rec.extend_from_slice(&(((*n as u32) << 4) | 0).to_le_bytes()); // nM
-        for _ in 0..((n + 1) / 2) {
+        rec.extend_from_slice(&((*n as u32) << 4).to_le_bytes()); // nM, op M = 0
+        for _ in 0..(*n as u32).div_ceil(2) {
             rec.push(0x11);
         } // 'A' = 1
         for _ in 0..*n {
