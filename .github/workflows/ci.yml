@@ -5,6 +5,7 @@ on:
     branches:
       - master
   pull_request:
+  merge_group:
 
 permissions:
   contents: read
@@ -74,3 +75,17 @@ jobs:
       # own step or its regressions ship unnoticed.
       - name: Run cache-builder tests
         run: cargo test -p datafusion-bio-function-vep --features cache-builder --lib cache::build
+
+  # The one check that the merge queue requires. It always runs: GitHub counts a
+  # required check that was skipped as passed.
+  ci-ok:
+    if: always()
+    needs: [build-test]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check that every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e 'all(.[]; .result == "success")' <<< "$NEEDS"
