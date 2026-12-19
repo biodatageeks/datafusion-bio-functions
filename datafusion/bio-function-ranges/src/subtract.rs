@@ -169,17 +169,21 @@ impl TableProvider for SubtractProvider {
     }
 }
 
+/// The physical node of `subtract`.
+///
+/// Public, with its fields, so that other crates can name, inspect and rebuild the node -
+/// e.g. the `PhysicalExtensionCodec` of a distributed engine that ships the plan to its workers.
 #[derive(Debug)]
-struct SubtractExec {
-    schema: SchemaRef,
-    left: Arc<dyn ExecutionPlan>,
-    right: Arc<dyn ExecutionPlan>,
-    left_columns: Arc<(String, String, String)>,
-    right_columns: Arc<(String, String, String)>,
-    left_contig_col_idx: usize,
-    strict: bool,
-    has_extra_cols: bool,
-    cache: Arc<PlanProperties>,
+pub struct SubtractExec {
+    pub schema: SchemaRef,
+    pub left: Arc<dyn ExecutionPlan>,
+    pub right: Arc<dyn ExecutionPlan>,
+    pub left_columns: Arc<(String, String, String)>,
+    pub right_columns: Arc<(String, String, String)>,
+    pub left_contig_col_idx: usize,
+    pub strict: bool,
+    pub has_extra_cols: bool,
+    pub cache: Arc<PlanProperties>,
 }
 
 impl DisplayAs for SubtractExec {
