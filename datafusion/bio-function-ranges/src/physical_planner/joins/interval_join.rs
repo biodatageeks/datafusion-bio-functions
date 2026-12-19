@@ -18,7 +18,9 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{
     DataFusionError, JoinSide, JoinType, Result, Statistics, internal_err, plan_err, project_schema,
 };
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
+};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::equivalence::{ProjectionMapping, join_equivalence_properties};
 use datafusion::physical_expr::expressions::CastExpr;
@@ -65,6 +67,118 @@ impl JoinLeftData {
     }
 }
 
+/// The build side of an [`IntervalJoinExec`] (the tree of every join key and the build-side rows),
+/// built before the join runs - e.g. once per query and shared by many tasks or processes. Built by
+/// [`build_prebuilt_build_side`] with the join's own build code, or put back together from its parts
+/// ([`PrebuiltBuildSide::from_parts`], e.g. after the trees were loaded from a file); used by
+/// [`IntervalJoinExec::try_new_with_build_side`].
+pub struct PrebuiltBuildSide(Arc<JoinLeftData>);
+
+impl Debug for PrebuiltBuildSide {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PrebuiltBuildSide(rows={})", self.0.batch.num_rows())
+    }
+}
+
+/// A join-key hash and the tree of that key (`PrebuiltBuildSide::parts`).
+type KeyTree<'a> = (u64, &'a coitrees::COITree<Position, u32>);
+
+/// A memory reservation outside any task's pool, for a build
+/// side that is built or loaded before the join runs.
+fn unaccounted_reservation(name: &str) -> MemoryReservation {
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    MemoryConsumer::new(name).register(&pool)
+}
+
+impl PrebuiltBuildSide {
+    /// A build side of the coitrees algorithm from its parts:
+    /// the join-key hash and the tree of every key (distinct keys, one tree each), and the
+    /// build-side rows the trees point to (by row position).
+    pub fn from_parts(
+        keys: Vec<u64>,
+        trees: Vec<coitrees::COITree<Position, u32>>,
+        batch: RecordBatch,
+    ) -> Result<Self> {
+        if keys.len() != trees.len() {
+            return internal_err!(
+                "PrebuiltBuildSide::from_parts: {} keys but {} trees",
+                keys.len(),
+                trees.len()
+            );
+        }
+        let n = keys.len();
+        let hash_map: AHashMap<u64, coitrees::COITree<Position, u32>> =
+            keys.into_iter().zip(trees).collect();
+        if hash_map.len() != n {
+            return internal_err!("PrebuiltBuildSide::from_parts: repeated join keys");
+        }
+        Ok(PrebuiltBuildSide(Arc::new(JoinLeftData::new(
+            IntervalJoinAlgorithm::Coitrees(hash_map),
+            batch,
+            unaccounted_reservation("PrebuiltBuildSide"),
+        ))))
+    }
+
+    /// The join algorithm this build side was built for.
+    fn algorithm(&self) -> Algorithm {
+        match &self.0.hash_map {
+            IntervalJoinAlgorithm::Coitrees(_) => Algorithm::Coitrees,
+            IntervalJoinAlgorithm::IntervalTree(_) => Algorithm::IntervalTree,
+            IntervalJoinAlgorithm::ArrayIntervalTree(_) => Algorithm::ArrayIntervalTree,
+            IntervalJoinAlgorithm::Lapper(_) => Algorithm::Lapper,
+            IntervalJoinAlgorithm::SuperIntervals(_) => Algorithm::SuperIntervals,
+            IntervalJoinAlgorithm::CoitreesNearest(_) => Algorithm::CoitreesNearest,
+            IntervalJoinAlgorithm::CoitreesCountOverlaps(_) => Algorithm::CoitreesCountOverlaps,
+        }
+    }
+
+    /// The parts of a coitrees build side (keys ascending), e.g. for
+    /// writing it to a file.
+    pub fn parts(&self) -> Result<(Vec<KeyTree<'_>>, &RecordBatch)> {
+        match &self.0.hash_map {
+            IntervalJoinAlgorithm::Coitrees(map) => {
+                let mut trees: Vec<_> = map.iter().map(|(key, tree)| (*key, tree)).collect();
+                trees.sort_unstable_by_key(|(key, _)| *key);
+                Ok((trees, &self.0.batch))
+            }
+            other => internal_err!(
+                "PrebuiltBuildSide::parts: only the coitrees algorithm, got {other:?}"
+            ),
+        }
+    }
+
+    /// Rows of the build side.
+    pub fn num_rows(&self) -> usize {
+        self.0.batch.num_rows()
+    }
+}
+
+/// The build side of an [`IntervalJoinExec`] in mode `CollectLeft`, built from a stream of the
+/// left input with the join's own build code (`build_left_data`, also used by
+/// `collect_left_input`) and hash function (`RandomState::default()`, a fixed seed, so the key
+/// hashes agree across processes).
+pub async fn build_prebuilt_build_side(
+    input: SendableRecordBatchStream,
+    on_left: Vec<PhysicalExprRef>,
+    left_interval: ColInterval,
+    algorithm: Algorithm,
+) -> Result<PrebuiltBuildSide> {
+    let metrics = BuildProbeJoinMetrics::new(0, &ExecutionPlanMetricsSet::new());
+    let schema = input.schema();
+    let data = build_left_data(
+        input,
+        schema,
+        RandomState::default(),
+        on_left,
+        metrics,
+        unaccounted_reservation("PrebuiltBuildSide"),
+        left_interval,
+        algorithm,
+    )
+    .await?;
+    Ok(PrebuiltBuildSide(Arc::new(data)))
+}
+
 #[derive(Debug)]
 pub struct IntervalJoinExec {
     /// left (build) side which gets hashed
@@ -103,6 +217,10 @@ pub struct IntervalJoinExec {
 
     algorithm: Algorithm,
     low_memory: bool,
+
+    /// A build side given by the caller
+    /// (`try_new_with_build_side`); `None`: collected from the left child.
+    prebuilt: Option<Arc<PrebuiltBuildSide>>,
 }
 
 impl IntervalJoinExec {
@@ -170,7 +288,71 @@ impl IntervalJoinExec {
             cache,
             algorithm,
             low_memory,
+            // The build side is collected from `left` (see `try_new_with_build_side`).
+            prebuilt: None,
         })
+    }
+
+    /// A join in mode `CollectLeft` with the build side `build`
+    /// given instead of collected from `left`, which is not executed - it only gives the schema
+    /// of the build-side rows (`build`'s batch must have it). Probing is unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_with_build_side(
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+        on: JoinOn,
+        filter: Option<JoinFilter>,
+        intervals: ColIntervals,
+        join_type: &JoinType,
+        projection: Option<Vec<usize>>,
+        null_equals_null: bool,
+        algorithm: Algorithm,
+        low_memory: bool,
+        build: Arc<PrebuiltBuildSide>,
+    ) -> Result<Self> {
+        // The probe follows the build side's algorithm, so the two must agree, and the build
+        // side's rows must have the left schema the join's output is built from.
+        if build.algorithm() != algorithm {
+            return plan_err!(
+                "IntervalJoinExec: the prebuilt build side was built for algorithm {}, the join uses {algorithm}",
+                build.algorithm()
+            );
+        }
+        if build.0.batch.schema() != left.schema() {
+            return plan_err!(
+                "IntervalJoinExec: the prebuilt build side does not have the left schema"
+            );
+        }
+        let mut exec = Self::try_new(
+            left,
+            right,
+            on,
+            filter,
+            intervals,
+            join_type,
+            projection,
+            PartitionMode::CollectLeft,
+            null_equals_null,
+            algorithm,
+            low_memory,
+        )?;
+        exec.prebuilt = Some(build);
+        Ok(exec)
+    }
+
+    /// `exec` (a copy of this join with new children or
+    /// projection) keeps this join's prebuilt build side, if its left child still has the
+    /// build side's schema.
+    fn keep_build_side(&self, mut exec: Self) -> Result<Self> {
+        if let Some(build) = &self.prebuilt
+            && build.0.batch.schema() != exec.left.schema()
+        {
+            return plan_err!(
+                "IntervalJoinExec: the prebuilt build side does not have the left schema"
+            );
+        }
+        exec.prebuilt = self.prebuilt.clone();
+        Ok(exec)
     }
 
     /// left (build) side which gets hashed
@@ -254,6 +436,8 @@ impl IntervalJoinExec {
             self.algorithm,
             self.low_memory,
         )
+        // Keep the prebuilt build side.
+        .and_then(|exec| self.keep_build_side(exec))
     }
 
     /// This function creates the cache object that stores the plan properties such as schema, equivalence properties, ordering, partitioning, etc.
@@ -364,7 +548,12 @@ impl DisplayAs for IntervalJoinExec {
                     display_filter,
                     display_projections,
                     self.algorithm
-                )
+                )?;
+                // A build side given by the caller is shown as `prebuilt_build_rows`.
+                if let Some(build) = &self.prebuilt {
+                    write!(f, ", prebuilt_build_rows={}", build.num_rows())?;
+                }
+                Ok(())
             }
             DisplayFormatType::TreeRender => {
                 let on = self
@@ -440,18 +629,21 @@ impl ExecutionPlan for IntervalJoinExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(IntervalJoinExec::try_new(
-            children[0].clone(),
-            children[1].clone(),
-            self.on.clone(),
-            self.filter.clone(),
-            self.intervals.clone(),
-            &self.join_type,
-            self.projection.clone(),
-            self.mode,
-            self.null_equals_null,
-            self.algorithm,
-            self.low_memory,
+        // Keep the prebuilt build side.
+        Ok(Arc::new(self.keep_build_side(
+            IntervalJoinExec::try_new(
+                children[0].clone(),
+                children[1].clone(),
+                self.on.clone(),
+                self.filter.clone(),
+                self.intervals.clone(),
+                &self.join_type,
+                self.projection.clone(),
+                self.mode,
+                self.null_equals_null,
+                self.algorithm,
+                self.low_memory,
+            )?,
         )?))
     }
 
@@ -479,21 +671,26 @@ impl ExecutionPlan for IntervalJoinExec {
 
         let join_metrics = BuildProbeJoinMetrics::new(partition, &self.metrics);
         let left_fut = match self.mode {
-            PartitionMode::CollectLeft => self.left_fut.once(|| {
-                let reservation =
-                    MemoryConsumer::new("HashJoinInput").register(context.memory_pool());
-                collect_left_input(
-                    None,
-                    self.random_state.clone(),
-                    self.left.clone(),
-                    on_left.clone(),
-                    context.clone(),
-                    join_metrics.clone(),
-                    reservation,
-                    left_interval,
-                    self.algorithm,
-                )
-            }),
+            PartitionMode::CollectLeft => match &self.prebuilt {
+                // A prebuilt build side replaces collecting the left input; the left child
+                // is not executed.
+                Some(build) => OnceFut::ready(Arc::clone(&build.0)),
+                None => self.left_fut.once(|| {
+                    let reservation =
+                        MemoryConsumer::new("HashJoinInput").register(context.memory_pool());
+                    collect_left_input(
+                        None,
+                        self.random_state.clone(),
+                        self.left.clone(),
+                        on_left.clone(),
+                        context.clone(),
+                        join_metrics.clone(),
+                        reservation,
+                        left_interval,
+                        self.algorithm,
+                    )
+                }),
+            },
             PartitionMode::Partitioned => {
                 let reservation = MemoryConsumer::new(format!("HashJoinInput[{partition}]"))
                     .register(context.memory_pool());
@@ -566,18 +763,21 @@ impl ExecutionPlan for IntervalJoinExec {
     }
 
     fn reset_state(self: Arc<Self>) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(IntervalJoinExec::try_new(
-            self.left.clone(),
-            self.right.clone(),
-            self.on.clone(),
-            self.filter.clone(),
-            self.intervals.clone(),
-            &self.join_type,
-            self.projection.clone(),
-            self.mode,
-            self.null_equals_null,
-            self.algorithm,
-            self.low_memory,
+        // Keep the prebuilt build side.
+        Ok(Arc::new(self.keep_build_side(
+            IntervalJoinExec::try_new(
+                self.left.clone(),
+                self.right.clone(),
+                self.on.clone(),
+                self.filter.clone(),
+                self.intervals.clone(),
+                &self.join_type,
+                self.projection.clone(),
+                self.mode,
+                self.null_equals_null,
+                self.algorithm,
+                self.low_memory,
+            )?,
         )?))
     }
 
@@ -626,6 +826,34 @@ async fn collect_left_input(
     // Depending on partition argument load single partition or whole left side in memory
     let stream = left_input.execute(left_input_partition, context.clone())?;
 
+    // The build from the stream onwards is shared with `build_prebuilt_build_side`.
+    build_left_data(
+        stream,
+        schema,
+        random_state,
+        on_left,
+        metrics,
+        reservation,
+        left_interval,
+        algorithm,
+    )
+    .await
+}
+
+/// The build side from a stream of the left input: the trees of the join keys and the rows.
+/// Shared by `collect_left_input` and [`build_prebuilt_build_side`], so both build the same
+/// structure.
+#[allow(clippy::too_many_arguments)]
+async fn build_left_data(
+    stream: SendableRecordBatchStream,
+    schema: SchemaRef,
+    random_state: RandomState,
+    on_left: Vec<PhysicalExprRef>,
+    metrics: BuildProbeJoinMetrics,
+    reservation: MemoryReservation,
+    left_interval: ColInterval,
+    algorithm: Algorithm,
+) -> Result<JoinLeftData> {
     // This operation performs 2 steps at once:
     // 1. creates a [JoinHashMap] of all batches from the stream
     // 2. stores the batches in a vector.
