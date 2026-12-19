@@ -334,10 +334,10 @@ impl PerBaseEmitter {
     pub fn new(contig: String, depth_vec: Vec<i32>, zero_based: bool) -> Self {
         let len = depth_vec.len();
         let (next_idx, end_idx) = if zero_based {
-            (0, len - 1) // exclude sentinel position (DenseContigDepth uses length+1)
+            (0, len - 2) // exclude the two sentinel positions (DenseContigDepth uses length+2)
         } else {
-            // 1-based: skip index 0, emit [1..len)
-            (1, len)
+            // 1-based: skip index 0 and the end sentinel, emit [1..len-1)
+            (1, len - 1)
         };
         Self {
             contig,
@@ -677,8 +677,8 @@ mod tests {
     #[test]
     fn test_per_base_emitter_single_read() {
         // 10-position contig with a single 5bp read at position 2
-        // Length 11 = contig_length(10) + 1 sentinel (matches DenseContigDepth::new)
-        let mut depth = vec![0i32; 11];
+        // Length 12 = contig_length(10) + 2 sentinels (matches DenseContigDepth::new)
+        let mut depth = vec![0i32; 12];
         depth[2] = 1;
         depth[7] = -1;
 
@@ -719,8 +719,8 @@ mod tests {
     #[test]
     fn test_per_base_emitter_chunking() {
         // 10-position contig with a read at position 3
-        // Length 11 = contig_length(10) + 1 sentinel (matches DenseContigDepth::new)
-        let mut depth = vec![0i32; 11];
+        // Length 12 = contig_length(10) + 2 sentinels (matches DenseContigDepth::new)
+        let mut depth = vec![0i32; 12];
         depth[3] = 1;
         depth[6] = -1;
 
@@ -762,8 +762,8 @@ mod tests {
 
     #[test]
     fn test_per_base_emitter_one_based() {
-        // 1-based: emits positions [1..len)
-        let mut depth = vec![0i32; 6]; // indices 0..5
+        // 1-based: emits positions [1..len-1)
+        let mut depth = vec![0i32; 7]; // indices 0..6
         depth[1] = 1; // 1-based position 1
         depth[4] = -1; // 1-based position 4
 
@@ -798,8 +798,8 @@ mod tests {
 
     #[test]
     fn test_per_base_emitter_flush_remaining() {
-        // Length 11 = contig_length(10) + 1 sentinel (matches DenseContigDepth::new)
-        let mut depth = vec![0i32; 11];
+        // Length 12 = contig_length(10) + 2 sentinels (matches DenseContigDepth::new)
+        let mut depth = vec![0i32; 12];
         depth[2] = 1;
         depth[7] = -1;
 
