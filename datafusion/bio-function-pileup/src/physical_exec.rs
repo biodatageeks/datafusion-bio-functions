@@ -219,7 +219,7 @@ enum StreamPhase {
     Emitting {
         pending_batches: VecDeque<RecordBatch>,
         per_base_emitter: Option<coverage::PerBaseEmitter>,
-        remaining_contigs: VecDeque<(String, Vec<i32>)>,
+        remaining_contigs: VecDeque<(String, DenseContigDepth)>,
     },
     /// Terminal state — no more output.
     Done,
@@ -361,7 +361,7 @@ fn merge_results(
     }
 
     if !dense_results.is_empty() {
-        merge_dense_results(dense_results, schema, batch_size, config)
+        merge_dense_results(dense_results)
     } else if !sparse_results.is_empty() {
         merge_sparse_results(sparse_results, schema, batch_size, config)
     } else {
@@ -370,12 +370,7 @@ fn merge_results(
 }
 
 /// Merge dense partition results by element-wise adding delta arrays per contig.
-fn merge_dense_results(
-    partitions: Vec<PartitionResult>,
-    schema: &SchemaRef,
-    batch_size: usize,
-    config: &PileupConfig,
-) -> StreamPhase {
+fn merge_dense_results(partitions: Vec<PartitionResult>) -> StreamPhase {
     let mut merged_depths: HashMap<String, DenseContigDepth> = HashMap::new();
 
     for part in partitions {
@@ -407,37 +402,17 @@ fn merge_dense_results(
     let mut contigs: Vec<String> = merged_depths.keys().cloned().collect();
     contigs.sort();
 
-    if config.per_base {
-        let remaining: VecDeque<(String, Vec<i32>)> = contigs
-            .into_iter()
-            .filter_map(|c| merged_depths.remove(&c).map(|d| (c, d.depth)))
-            .collect();
+    // Contigs are converted one at a time as the stream reaches them, so the
+    // output of only one contig is held in memory at once.
+    let remaining: VecDeque<(String, DenseContigDepth)> = contigs
+        .into_iter()
+        .filter_map(|c| merged_depths.remove(&c).map(|d| (c, d)))
+        .collect();
 
-        StreamPhase::Emitting {
-            pending_batches: VecDeque::new(),
-            per_base_emitter: None,
-            remaining_contigs: remaining,
-        }
-    } else {
-        let mut pending_batches = VecDeque::new();
-        for contig in &contigs {
-            if let Some(depth) = merged_depths.get(contig)
-                && let Ok(batches) = coverage::dense_depth_to_record_batches(
-                    contig,
-                    depth,
-                    schema,
-                    batch_size,
-                    config.zero_based,
-                )
-            {
-                pending_batches.extend(batches);
-            }
-        }
-        StreamPhase::Emitting {
-            pending_batches,
-            per_base_emitter: None,
-            remaining_contigs: VecDeque::new(),
-        }
+    StreamPhase::Emitting {
+        pending_batches: VecDeque::new(),
+        per_base_emitter: None,
+        remaining_contigs: remaining,
     }
 }
 
@@ -545,13 +520,29 @@ impl Stream for MergingPileupStream {
                         return Poll::Ready(Some(Ok(batch)));
                     }
 
-                    // 2. Start next contig for per-base mode
-                    if let Some((contig, depth_vec)) = remaining_contigs.pop_front() {
-                        *per_base_emitter = Some(coverage::PerBaseEmitter::new(
-                            contig,
-                            depth_vec,
-                            this.config.zero_based,
-                        ));
+                    // 2. Start next contig
+                    if let Some((contig, depth)) = remaining_contigs.pop_front() {
+                        if this.config.per_base {
+                            *per_base_emitter = Some(coverage::PerBaseEmitter::new(
+                                contig,
+                                depth.depth,
+                                this.config.zero_based,
+                            ));
+                        } else {
+                            match coverage::dense_depth_to_record_batches(
+                                &contig,
+                                &depth,
+                                &this.schema,
+                                this.batch_size,
+                                this.config.zero_based,
+                            ) {
+                                Ok(batches) => pending_batches.extend(batches),
+                                Err(e) => {
+                                    this.phase = StreamPhase::Done;
+                                    return Poll::Ready(Some(Err(e)));
+                                }
+                            }
+                        }
                         continue;
                     }
 
