@@ -6,8 +6,9 @@ on:
 
 jobs:
   claude-review:
-    # The bug-fix pipeline reviews the pull requests that its App opens from bugfix/*.
-    if: ${{ !(github.event.pull_request.user.login == 'biodatageeks-bug-pipeline[bot]' && startsWith(github.head_ref, 'bugfix/')) }}
+    # The bug-fix pipeline reviews the pull requests that its App opens from bugfix/*. The one from
+    # pipeline/bump-formats only moves the pins of datafusion-bio-formats to a new release.
+    if: ${{ !(github.event.pull_request.user.login == 'biodatageeks-bug-pipeline[bot]' && (startsWith(github.head_ref, 'bugfix/') || github.head_ref == 'pipeline/bump-formats')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
