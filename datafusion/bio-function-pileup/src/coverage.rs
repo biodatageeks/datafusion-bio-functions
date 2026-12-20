@@ -168,6 +168,17 @@ pub fn dense_depth_to_coverage_blocks_bounded(
     start_offset: usize,
     zero_based: bool,
 ) -> Vec<CoverageBlock> {
+    dense_depth_to_coverage_blocks_open(contig, depth_slice, start_offset, zero_based).0
+}
+
+/// [`dense_depth_to_coverage_blocks_bounded`], which also returns the
+/// coverage and start of the block that is still open at the end of the slice.
+fn dense_depth_to_coverage_blocks_open(
+    contig: &str,
+    depth_slice: &[i32],
+    start_offset: usize,
+    zero_based: bool,
+) -> (Vec<CoverageBlock>, i32, usize) {
     let contig_arc: Arc<str> = Arc::from(contig);
     let mut blocks = Vec::new();
     let mut cov: i32 = 0;
@@ -198,7 +209,7 @@ pub fn dense_depth_to_coverage_blocks_bounded(
         prev_cov = cov;
     }
 
-    blocks
+    (blocks, cov, block_start)
 }
 
 /// Coverage blocks of one contig's dense depth, with a block that is still
@@ -212,23 +223,22 @@ fn dense_contig_depth_to_coverage_blocks(
     depth: &DenseContigDepth,
     zero_based: bool,
 ) -> Vec<CoverageBlock> {
-    let range = depth.touched_range();
-    let mut blocks =
-        dense_depth_to_coverage_blocks_bounded(contig, range, depth.touched_start(), zero_based);
-    let open_cov: i32 = range.iter().sum();
+    let (mut blocks, open_cov, block_start) = dense_depth_to_coverage_blocks_open(
+        contig,
+        depth.touched_range(),
+        depth.touched_start(),
+        zero_based,
+    );
     // The array has `length + 1` entries; the contig ends before index
     // `length` (0-based) or `length + 1` (1-based).
     let contig_end = depth.depth.len() - if zero_based { 1 } else { 0 };
-    if let Some(last) = range.iter().rposition(|&d| d != 0) {
-        let block_start = depth.touched_start() + last;
-        if open_cov != 0 && block_start < contig_end {
-            blocks.push(CoverageBlock {
-                contig: Arc::from(contig),
-                pos_start: block_start as i32,
-                pos_end: block_end(contig_end, zero_based),
-                coverage: open_cov as i16,
-            });
-        }
+    if open_cov != 0 && block_start < contig_end {
+        blocks.push(CoverageBlock {
+            contig: Arc::from(contig),
+            pos_start: block_start as i32,
+            pos_end: block_end(contig_end, zero_based),
+            coverage: open_cov as i16,
+        });
     }
     blocks
 }
