@@ -201,6 +201,38 @@ pub fn dense_depth_to_coverage_blocks_bounded(
     blocks
 }
 
+/// Coverage blocks of one contig's dense depth, with a block that is still
+/// open at the end of the array closed at the contig's last base.
+///
+/// The closing delta of a read that ends on the last base of a 1-based
+/// contig, or that runs past the contig end, falls outside the array, so no
+/// delta ends its block.
+fn dense_contig_depth_to_coverage_blocks(
+    contig: &str,
+    depth: &DenseContigDepth,
+    zero_based: bool,
+) -> Vec<CoverageBlock> {
+    let range = depth.touched_range();
+    let mut blocks =
+        dense_depth_to_coverage_blocks_bounded(contig, range, depth.touched_start(), zero_based);
+    let open_cov: i32 = range.iter().sum();
+    // The array has `length + 1` entries; the contig ends before index
+    // `length` (0-based) or `length + 1` (1-based).
+    let contig_end = depth.depth.len() - if zero_based { 1 } else { 0 };
+    if let Some(last) = range.iter().rposition(|&d| d != 0) {
+        let block_start = depth.touched_start() + last;
+        if open_cov != 0 && block_start < contig_end {
+            blocks.push(CoverageBlock {
+                contig: Arc::from(contig),
+                pos_start: block_start as i32,
+                pos_end: block_end(contig_end, zero_based),
+                coverage: open_cov as i16,
+            });
+        }
+    }
+    blocks
+}
+
 /// Convert a single contig's dense depth to a RecordBatch.
 ///
 /// Uses the tracked touched-range bounds from `DenseContigDepth` to scan
@@ -211,12 +243,7 @@ pub fn dense_depth_to_record_batch(
     schema: &SchemaRef,
     zero_based: bool,
 ) -> datafusion::common::Result<RecordBatch> {
-    let blocks = dense_depth_to_coverage_blocks_bounded(
-        contig,
-        depth.touched_range(),
-        depth.touched_start(),
-        zero_based,
-    );
+    let blocks = dense_contig_depth_to_coverage_blocks(contig, depth, zero_based);
     coverage_blocks_to_record_batch(&blocks, schema)
 }
 
@@ -228,12 +255,7 @@ pub fn dense_depth_to_record_batches(
     batch_size: usize,
     zero_based: bool,
 ) -> datafusion::common::Result<Vec<RecordBatch>> {
-    let blocks = dense_depth_to_coverage_blocks_bounded(
-        contig,
-        depth.touched_range(),
-        depth.touched_start(),
-        zero_based,
-    );
+    let blocks = dense_contig_depth_to_coverage_blocks(contig, depth, zero_based);
     coverage_blocks_to_chunked_batches(&blocks, schema, batch_size)
 }
 
@@ -334,10 +356,10 @@ impl PerBaseEmitter {
     pub fn new(contig: String, depth_vec: Vec<i32>, zero_based: bool) -> Self {
         let len = depth_vec.len();
         let (next_idx, end_idx) = if zero_based {
-            (0, len - 2) // exclude the two sentinel positions (DenseContigDepth uses length+2)
+            (0, len - 1) // exclude sentinel position (DenseContigDepth uses length+1)
         } else {
-            // 1-based: skip index 0 and the end sentinel, emit [1..len-1)
-            (1, len - 1)
+            // 1-based: skip index 0, emit [1..len)
+            (1, len)
         };
         Self {
             contig,
@@ -677,8 +699,8 @@ mod tests {
     #[test]
     fn test_per_base_emitter_single_read() {
         // 10-position contig with a single 5bp read at position 2
-        // Length 12 = contig_length(10) + 2 sentinels (matches DenseContigDepth::new)
-        let mut depth = vec![0i32; 12];
+        // Length 11 = contig_length(10) + 1 sentinel (matches DenseContigDepth::new)
+        let mut depth = vec![0i32; 11];
         depth[2] = 1;
         depth[7] = -1;
 
@@ -719,8 +741,8 @@ mod tests {
     #[test]
     fn test_per_base_emitter_chunking() {
         // 10-position contig with a read at position 3
-        // Length 12 = contig_length(10) + 2 sentinels (matches DenseContigDepth::new)
-        let mut depth = vec![0i32; 12];
+        // Length 11 = contig_length(10) + 1 sentinel (matches DenseContigDepth::new)
+        let mut depth = vec![0i32; 11];
         depth[3] = 1;
         depth[6] = -1;
 
@@ -762,8 +784,8 @@ mod tests {
 
     #[test]
     fn test_per_base_emitter_one_based() {
-        // 1-based: emits positions [1..len-1)
-        let mut depth = vec![0i32; 7]; // indices 0..6
+        // 1-based: emits positions [1..len)
+        let mut depth = vec![0i32; 6]; // indices 0..5
         depth[1] = 1; // 1-based position 1
         depth[4] = -1; // 1-based position 4
 
@@ -798,8 +820,8 @@ mod tests {
 
     #[test]
     fn test_per_base_emitter_flush_remaining() {
-        // Length 12 = contig_length(10) + 2 sentinels (matches DenseContigDepth::new)
-        let mut depth = vec![0i32; 12];
+        // Length 11 = contig_length(10) + 1 sentinel (matches DenseContigDepth::new)
+        let mut depth = vec![0i32; 11];
         depth[2] = 1;
         depth[7] = -1;
 

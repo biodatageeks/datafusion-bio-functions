@@ -165,7 +165,7 @@ async fn one_based_blocks_keep_last_base_of_contig() {
     )
     .await;
     assert_eq!(rows, expected_one_based());
-    // The larger dense array must not add a position past the contig's end.
+    // Per-base output must cover each position of the contig once.
     assert_per_base_covers_each_contig_position_once(&ctx, &path).await;
 }
 
