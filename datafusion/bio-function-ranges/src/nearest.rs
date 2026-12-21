@@ -163,19 +163,23 @@ impl TableProvider for NearestProvider {
     }
 }
 
+/// The physical node of `nearest`.
+///
+/// Public, with its fields, so that other crates can name, inspect and rebuild the node -
+/// e.g. the `PhysicalExtensionCodec` of a distributed engine that ships the plan to its workers.
 #[derive(Debug)]
-struct NearestExec {
-    schema: SchemaRef,
-    left_batch: Arc<RecordBatch>,
-    indexes: Arc<AHashMap<String, NearestIntervalIndex>>,
-    right: Arc<dyn ExecutionPlan>,
-    columns_1: Arc<(String, String, String)>,
-    columns_2: Arc<(String, String, String)>,
-    filter_op: FilterOp,
-    include_overlaps: bool,
-    k: usize,
-    compute_distance: bool,
-    cache: Arc<PlanProperties>,
+pub struct NearestExec {
+    pub schema: SchemaRef,
+    pub left_batch: Arc<RecordBatch>,
+    pub indexes: Arc<AHashMap<String, NearestIntervalIndex>>,
+    pub right: Arc<dyn ExecutionPlan>,
+    pub columns_1: Arc<(String, String, String)>,
+    pub columns_2: Arc<(String, String, String)>,
+    pub filter_op: FilterOp,
+    pub include_overlaps: bool,
+    pub k: usize,
+    pub compute_distance: bool,
+    pub cache: Arc<PlanProperties>,
 }
 
 impl DisplayAs for NearestExec {
@@ -480,7 +484,10 @@ fn get_nearest_stream(
     Ok(Box::pin(adapted_stream))
 }
 
-fn build_nearest_indexes(
+/// Builds the per-contig indexes [`NearestExec`] probes, from the rows of `batch`.
+/// Public so that a node rebuilt outside the crate gets exactly the indexes `scan()` builds
+/// (the `position` of an indexed interval is its row in `batch`).
+pub fn build_nearest_indexes(
     batch: &RecordBatch,
     columns: (&str, &str, &str),
 ) -> Result<AHashMap<String, NearestIntervalIndex>> {
