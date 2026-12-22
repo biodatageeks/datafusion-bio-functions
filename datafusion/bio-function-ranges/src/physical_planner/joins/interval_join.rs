@@ -27,6 +27,7 @@ use datafusion::physical_expr::expressions::CastExpr;
 use datafusion::physical_expr::{Distribution, Partitioning, PhysicalExpr, PhysicalExprRef};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::common::can_project;
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::EmissionType;
 use datafusion::physical_plan::execution_plan::apply_expression_roots;
 use datafusion::physical_plan::joins::PartitionMode;
@@ -295,7 +296,8 @@ impl IntervalJoinExec {
 
     /// A join in mode `CollectLeft` with the build side `build`
     /// given instead of collected from `left`, which is not executed - it only gives the schema
-    /// of the build-side rows (`build`'s batch must have it). Probing is unchanged.
+    /// of the build-side rows (`build`'s batch must have it); its other plan properties, such
+    /// as equivalences, are not carried into the join's. Probing is unchanged.
     #[allow(clippy::too_many_arguments)]
     pub fn try_new_with_build_side(
         left: Arc<dyn ExecutionPlan>,
@@ -323,7 +325,7 @@ impl IntervalJoinExec {
                 "IntervalJoinExec: the prebuilt build side does not have the left schema"
             );
         }
-        let mut exec = Self::try_new(
+        let exec = Self::try_new(
             left,
             right,
             on,
@@ -336,23 +338,41 @@ impl IntervalJoinExec {
             algorithm,
             low_memory,
         )?;
-        exec.prebuilt = Some(build);
-        Ok(exec)
+        exec.with_prebuilt(build)
+    }
+
+    /// `self` with the build side `build`. The left child is not executed, so its
+    /// data-dependent properties (equivalences, constants, orderings) need not hold for the
+    /// rows of `build`: the plan properties are computed again from a left child that has
+    /// only its schema.
+    fn with_prebuilt(mut self, build: Arc<PrebuiltBuildSide>) -> Result<Self> {
+        let schema_only: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(self.left.schema()));
+        self.cache = Arc::new(Self::compute_properties(
+            &schema_only,
+            &self.right,
+            Arc::clone(&self.join_schema),
+            self.join_type,
+            &self.on,
+            self.mode,
+            self.projection.as_ref(),
+        )?);
+        self.prebuilt = Some(build);
+        Ok(self)
     }
 
     /// `exec` (a copy of this join with new children or
     /// projection) keeps this join's prebuilt build side, if its left child still has the
     /// build side's schema.
-    fn keep_build_side(&self, mut exec: Self) -> Result<Self> {
-        if let Some(build) = &self.prebuilt
-            && build.0.batch.schema() != exec.left.schema()
-        {
+    fn keep_build_side(&self, exec: Self) -> Result<Self> {
+        let Some(build) = &self.prebuilt else {
+            return Ok(exec);
+        };
+        if build.0.batch.schema() != exec.left.schema() {
             return plan_err!(
                 "IntervalJoinExec: the prebuilt build side does not have the left schema"
             );
         }
-        exec.prebuilt = self.prebuilt.clone();
-        Ok(exec)
+        exec.with_prebuilt(Arc::clone(build))
     }
 
     /// left (build) side which gets hashed

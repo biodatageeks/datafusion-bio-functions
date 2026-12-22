@@ -12,7 +12,10 @@ use datafusion::datasource::MemTable;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{binary, col};
 use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::PartitionMode;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions,
@@ -273,6 +276,89 @@ async fn prebuilt_build_side_must_match_the_join() {
         ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
     );
     assert!(replaced.is_err());
+}
+
+/// What a plan declares about its output: its equivalences and its partitioning.
+fn declared(plan: &dyn ExecutionPlan) -> String {
+    let props = plan.properties();
+    format!(
+        "{} / {}",
+        props.equivalence_properties(),
+        props.output_partitioning()
+    )
+}
+
+#[tokio::test]
+async fn prebuilt_build_side_ignores_the_properties_of_the_left_child() {
+    let ctx = session();
+    let join = planned_join(&ctx).await;
+    let built = Arc::new(build_side(&join, &ctx).await);
+
+    // A left child that declares pos_start = pos_end, which no build-side row satisfies.
+    let schema = join.left.schema();
+    let equal = binary(
+        col("pos_start", &schema).unwrap(),
+        Operator::Eq,
+        col("pos_end", &schema).unwrap(),
+        &schema,
+    )
+    .unwrap();
+    let claiming: Arc<dyn ExecutionPlan> = Arc::new(
+        FilterExec::try_new(equal, Arc::new(EmptyExec::new(Arc::clone(&schema)))).unwrap(),
+    );
+    let schema_only =
+        || -> Arc<dyn ExecutionPlan> { Arc::new(EmptyExec::new(Arc::clone(&schema))) };
+    let over = |left: Arc<dyn ExecutionPlan>| {
+        IntervalJoinExec::try_new_with_build_side(
+            left,
+            Arc::clone(&join.right),
+            join.on.clone(),
+            join.filter.clone(),
+            join.intervals.clone(),
+            &join.join_type,
+            join.projection.clone(),
+            join.null_equals_null,
+            Algorithm::Coitrees,
+            false,
+            Arc::clone(&built),
+        )
+        .unwrap()
+    };
+    let reference = over(schema_only());
+
+    // A join that collects that child declares the equality...
+    let collecting = IntervalJoinExec::try_new(
+        Arc::clone(&claiming),
+        Arc::clone(&join.right),
+        join.on.clone(),
+        join.filter.clone(),
+        join.intervals.clone(),
+        &join.join_type,
+        join.projection.clone(),
+        PartitionMode::CollectLeft,
+        join.null_equals_null,
+        Algorithm::Coitrees,
+        false,
+    )
+    .unwrap();
+    assert_ne!(declared(&collecting), declared(&reference));
+
+    // ...a join over the prebuilt build side does not, nor do its copies with new children or
+    // with a projection.
+    let prebuilt = over(Arc::clone(&claiming));
+    assert_eq!(declared(&prebuilt), declared(&reference));
+    let copy = (Arc::new(over(schema_only())) as Arc<dyn ExecutionPlan>)
+        .replace_children(
+            vec![Arc::clone(&claiming), Arc::clone(&join.right)],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+        .unwrap();
+    assert_eq!(declared(copy.as_ref()), declared(&reference));
+    let all: Vec<usize> = (0..prebuilt.schema().fields().len()).collect();
+    assert_eq!(
+        declared(&prebuilt.with_projection(Some(all.clone())).unwrap()),
+        declared(&reference.with_projection(Some(all)).unwrap()),
+    );
 }
 
 #[test]
